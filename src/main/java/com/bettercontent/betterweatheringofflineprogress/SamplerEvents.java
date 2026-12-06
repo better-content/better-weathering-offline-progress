@@ -19,6 +19,12 @@ public final class SamplerEvents {
     private static final Map<ResourceKey<Level>, Set<Long>> PENDING = new ConcurrentHashMap<>();
     private static final Map<ResourceKey<Level>, Set<Long>> DEFERRED_UNLOAD_SAVES = new ConcurrentHashMap<>();
 
+    private static final Map<ResourceKey<Level>, Map<Long, ExposureClock>> WAITING = new ConcurrentHashMap<>();
+
+    private static Map<Long, ExposureClock> waiting(ServerLevel level) {
+        return WAITING.computeIfAbsent(level.dimension(), ignored -> new ConcurrentHashMap<>());
+    }
+
     private SamplerEvents() {
     }
 
@@ -50,14 +56,26 @@ public final class SamplerEvents {
         final ExposureClock now = exposure.clock();
         int sampled = 0, unavailable = 0, skipped = 0;
         for (long packedPos : positions) {
+            ExposureClock debt = waiting(level).get(packedPos);
+            if (debt != null && Math.floorMod(level.getGameTime() + Long.hashCode(packedPos), 20) != 0) {
+                pending(level).add(packedPos);
+                continue;
+            }
             final ChunkPos pos = new ChunkPos(packedPos);
             final LevelChunk chunk = level.getChunkSource().getChunkNow(pos.x, pos.z);
-            if (chunk == null || !ChunkExposureData.initialized(level, chunk)) { unavailable++; continue; }
-            final ExposureClock elapsed = now.subtractClamped(ChunkExposureData.read(level, chunk));
+            if (chunk == null) { pending(level).add(packedPos); unavailable++; continue; }
+            if (!ChunkExposureData.initialized(level, chunk)) { unavailable++; continue; }
+            final ExposureClock elapsed = debt != null ? debt : now.subtractClamped(ChunkExposureData.read(level, chunk));
             if (SamplerConfig.ENABLED.get() && elapsed.total() >= SamplerConfig.MINIMUM_UNLOADED_TICKS.get()) {
-                EndpointSampler.sample(level, chunk, elapsed);
+                if (!EndpointSampler.sample(level, chunk, elapsed)) {
+                    waiting(level).put(packedPos, elapsed);
+                    pending(level).add(packedPos);
+                    unavailable++;
+                    continue;
+                }
                 sampled++;
             } else skipped++;
+            waiting(level).remove(packedPos);
             ChunkExposureData.write(level, chunk, now);
         }
         if (PlaytestDiagnostics.LOG.enabled("catchup")) {
@@ -72,7 +90,10 @@ public final class SamplerEvents {
     public static void onChunkSave(final ChunkDataEvent.Save event) {
         if (!(event.getLevel() instanceof ServerLevel level) || !(event.getChunk() instanceof LevelChunk chunk)) return;
         final long position = chunk.getPos().toLong();
-        if (!pending(level).contains(position) && !deferred(level).remove(position)) {
+        ExposureClock debt = waiting(level).get(position);
+        if (debt != null) {
+            ChunkExposureData.recordForSave(level, chunk, ExposureSavedData.get(level).clock().subtractClamped(debt));
+        } else if (!pending(level).contains(position) && !deferred(level).contains(position)) {
             ChunkExposureData.recordForSave(level, chunk, ExposureSavedData.get(level).clock());
         }
         ChunkExposureData.save(level, chunk, event.getData());
@@ -85,6 +106,8 @@ public final class SamplerEvents {
         if (pending(level).remove(position)) {
             // If unloading wins the race with the first level tick, keep the
             // old snapshot so this elapsed exposure remains available later.
+            ExposureClock debt = waiting(level).remove(position);
+            if (debt != null) ChunkExposureData.write(level, chunk, ExposureSavedData.get(level).clock().subtractClamped(debt));
             deferred(level).add(position);
         } else {
             ChunkExposureData.write(level, chunk, ExposureSavedData.get(level).clock());
@@ -100,6 +123,7 @@ public final class SamplerEvents {
     }
 
     public static void stopped() {
+        WAITING.clear();
         PENDING.clear();
         DEFERRED_UNLOAD_SAVES.clear();
     }

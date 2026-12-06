@@ -14,7 +14,9 @@ import com.ordana.immersive_weathering.data.block_growths.TickSource;
 import com.ordana.immersive_weathering.data.block_growths.growths.ConfigurableBlockGrowth;
 import com.ordana.immersive_weathering.data.block_growths.growths.IBlockGrowth;
 import com.ordana.immersive_weathering.data.block_growths.growths.builtin.BuiltinBlockGrowth;
-import com.ordana.immersive_weathering.data.block_growths.growths.builtin.SnowIcicleGrowth;
+import com.ordana.immersive_weathering.data.position_tests.IPositionRuleTest;
+import com.bettercontent.betterweatheringofflineprogress.mixin.AroundPredicateAccessor;
+import com.bettercontent.betterweatheringofflineprogress.mixin.CompositePredicateAccessor;
 import com.ordana.immersive_weathering.reg.ModTags;
 import com.ordana.immersive_weathering.util.Weatherable;
 import java.util.ArrayList;
@@ -27,7 +29,6 @@ import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
 import net.minecraft.core.SectionPos;
 import net.minecraft.server.level.ServerLevel;
-import net.minecraft.tags.BlockTags;
 import net.minecraft.tags.FluidTags;
 import net.minecraft.util.RandomSource;
 import net.minecraft.world.level.GameRules;
@@ -43,17 +44,37 @@ public final class EndpointSampler {
     private EndpointSampler() {
     }
 
-    public static void sample(final ServerLevel level, final LevelChunk chunk, final ExposureClock elapsed) {
+    public static boolean sample(final ServerLevel level, final LevelChunk chunk, final ExposureClock elapsed) {
         final int randomTickSpeed = level.getGameRules().getInt(GameRules.RULE_RANDOMTICKING);
         if (randomTickSpeed <= 0 || elapsed.total() <= 0) {
             if (PlaytestDiagnostics.LOG.enabled("catchup")) PlaytestDiagnostics.LOG.event("catchup", "weathering.catchup", "server", "skipped",
                 randomTickSpeed <= 0 ? "random_ticks_disabled" : "no_exposure", () -> "");
-            return;
+            return true;
         }
+        ImmediateChunks scope = new ImmediateChunks(level.getChunkSource(), chunk.getPos().x, chunk.getPos().z);
+        if (!scope.open()) return false;
+        try {
+            return sampleReady(level, chunk, elapsed, randomTickSpeed);
+        } finally {
+            scope.close();
+        }
+    }
 
+    private static boolean sampleReady(ServerLevel level, LevelChunk chunk, ExposureClock elapsed, int randomTickSpeed) {
         final List<EndpointAction> actions = new ArrayList<>();
-        final double randomSelection = ProbabilityMath.randomSelectionChance(randomTickSpeed);
         final double density = SamplerConfig.DENSITY_MULTIPLIER.get();
+        try {
+            collect(level, chunk, elapsed, randomTickSpeed, density, actions);
+        } catch (ImmediateChunks.Unavailable missing) {
+            // All work so far is read-only. Discard the plan, not the exposure.
+            return false;
+        }
+        return apply(level, chunk, elapsed, randomTickSpeed, density, actions);
+    }
+
+    private static void collect(ServerLevel level, LevelChunk chunk, ExposureClock elapsed, int randomTickSpeed,
+                                double density, List<EndpointAction> actions) {
+        final double randomSelection = ProbabilityMath.randomSelectionChance(randomTickSpeed);
         final BlockPos.MutableBlockPos cursor = new BlockPos.MutableBlockPos();
         final LevelChunkSection[] sections = chunk.getSections();
 
@@ -75,13 +96,21 @@ public final class EndpointSampler {
         }
 
         collectSurfaceRules(level, chunk, elapsed, randomTickSpeed, density, actions);
+    }
+
+    private static boolean apply(ServerLevel level, LevelChunk chunk, ExposureClock elapsed, int randomTickSpeed,
+                                 double density, List<EndpointAction> actions) {
         actions.sort((first, second) -> EndpointActionOrder.compare(
                 first.pos().asLong(), first.seed(), first.discriminator(),
                 second.pos().asLong(), second.seed(), second.discriminator()
         ));
+        for (EndpointAction action : actions) {
+            if (action.range() > 16 && !configurableNeighborhoodLoaded(action.pos(), action.range(), neighbor ->
+                    level.getChunkSource().getChunkNow(neighbor.getX() >> 4, neighbor.getZ() >> 4) != null)) return false;
+        }
         int applied = 0;
         for (EndpointAction action : actions) {
-            if (!level.getBlockState(action.pos()).equals(action.expectedState())) continue;
+            if (!chunk.getBlockState(action.pos()).equals(action.expectedState())) continue;
             action.operation().run();
             applied++;
         }
@@ -96,6 +125,7 @@ public final class EndpointSampler {
                 () -> PlaytestLog.fields("unloaded_ticks", elapsed.total(), "random_tick_speed", randomTickSpeed, "density", density,
                     "actions_invoked", invoked, "block_mutations", "UNKNOWN"));
         }
+        return true;
     }
 
     private static void collectStructural(
@@ -226,9 +256,8 @@ public final class EndpointSampler {
             for (int localX = 0; localX < 16; localX++) {
                 final int x = chunk.getPos().getMinBlockX() + localX;
                 final int z = chunk.getPos().getMinBlockZ() + localZ;
-                final BlockPos air = level.getHeightmapPos(Heightmap.Types.MOTION_BLOCKING, new BlockPos(x, 0, z));
-                final BlockPos pos = air.below();
-                final BlockState state = level.getBlockState(pos);
+                final BlockPos pos = new BlockPos(x, chunk.getHeight(Heightmap.Types.MOTION_BLOCKING, localX, localZ), z);
+                final BlockState state = chunk.getBlockState(pos);
                 collectRules(level, pos, state, TickSource.CLEAR_SKY, elapsed.clear(), selectionChance, density, actions);
                 final Biome.Precipitation precipitation = level.getBiome(pos).value().getPrecipitationAt(pos);
                 if (precipitation == Biome.Precipitation.RAIN) {
@@ -257,22 +286,30 @@ public final class EndpointSampler {
         if (universal != null) rules.addAll(universal);
         for (IBlockGrowth rule : rules) {
             if (rule instanceof BuiltinBlockGrowth builtin && builtin.getName().startsWith("lightning")) continue;
-            if (rule instanceof SnowIcicleGrowth && !snowIcicleNeighborhoodLoaded(
-                    pos, state.is(BlockTags.SNOW) ? 2 : 1, level::hasChunkAt)) continue;
             final double growthChance = growthChance(rule);
             final long seed = seed(level, pos, new ExposureClock(exposure, 0, 0, 0), ruleKey(rule, source));
             final RandomSource random = RandomSource.create(seed);
             if (!ProbabilityMath.occurs(random, exposure, selectionChance * growthChance * density)) continue;
-            actions.add(new EndpointAction(pos, state, seed, ruleKey(rule, source), () -> {
-                if (rule instanceof ConfigurableBlockGrowth configurable
-                        && !configurableNeighborhoodLoaded(pos, configurable.getAreaCondition().getMaxRange(),
-                        neighbor -> level.getChunkSource().getChunkNow(
-                                SectionPos.blockToSectionCoord(neighbor.getX()),
-                                SectionPos.blockToSectionCoord(neighbor.getZ())) != null)) return;
+            actions.add(new EndpointAction(pos, state, seed, ruleKey(rule, source),
+                    rule instanceof ConfigurableBlockGrowth configurable ? Math.max(configurable.getAreaCondition().getMaxRange(), positionRange(configurable.getPositionTests())) : 0, () -> {
                 ChanceBypass.run(RandomSource.create(seed),
                         () -> rule.tryGrowing(pos, state, level, () -> level.getBiome(pos)));
             }));
         }
+    }
+
+    // BlockTest's offset codec is bounded by 16. HasAround translates the origin
+    // by one face at every nesting level, including under logical combinators.
+    private static int positionRange(List<IPositionRuleTest> tests) {
+        int range = 0;
+        for (IPositionRuleTest test : tests) range = Math.max(range, positionRange(test));
+        return range;
+    }
+
+    private static int positionRange(IPositionRuleTest test) {
+        if (test instanceof AroundPredicateAccessor around) return 1 + positionRange(around.sampler$child());
+        if (test instanceof CompositePredicateAccessor composite) return positionRange(composite.sampler$children());
+        return 16;
     }
 
     static boolean configurableNeighborhoodLoaded(
@@ -351,7 +388,10 @@ public final class EndpointSampler {
     }
 
     private record EndpointAction(
-            BlockPos pos, BlockState expectedState, long seed, String discriminator, Runnable operation
+            BlockPos pos, BlockState expectedState, long seed, String discriminator, int range, Runnable operation
     ) {
+        EndpointAction(BlockPos pos, BlockState expected, long seed, String key, Runnable operation) {
+            this(pos, expected, seed, key, 0, operation);
+        }
     }
 }

@@ -86,6 +86,20 @@ public final class SamplerGameTests {
         helper.assertTrue(!fullChunkLoaded.test(missing), "regression fixture must begin without a FULL chunk");
         helper.assertTrue(!EndpointSampler.configurableNeighborhoodLoaded(missing, 8, fullChunkLoaded),
                 "an unloaded native area must skip rather than request chunk promotion");
+        ImmediateChunks scope = new ImmediateChunks(level.getChunkSource(), origin.getX() >> 4, origin.getZ() >> 4);
+        helper.assertTrue(scope.open(), "fixture needs a complete immediate halo");
+        try {
+            // Exercise the real Level -> ServerChunkCache dispatch used by PatchSpreader.
+            level.getBlockState(origin);
+            try {
+                level.getBlockState(missing);
+                helper.fail("native required read escaped the immediate-only scope");
+            } catch (ImmediateChunks.Unavailable expected) {
+                // A missing required read is not air, and must not start a chunk request.
+            }
+        } finally {
+            scope.close();
+        }
         helper.assertTrue(!fullChunkLoaded.test(missing), "neighborhood validation must not load or generate the missing chunk");
         helper.succeed();
     }
@@ -168,6 +182,19 @@ public final class SamplerGameTests {
         level.getChunkSource().addRegionTicket(RELOAD_WITNESS, position, 0, position);
         helper.runAfterDelay(2, () -> {
             try {
+                helper.assertTrue(level.getChunkSource().getChunkNow(x + 1, z + 1) == null,
+                        "Sampling must not promote the missing corner");
+                helper.assertTrue(restored.equals(ChunkExposureData.read(level, returning)),
+                        "Deferred evaluation must not consume the saved exposure");
+                level.getChunkSource().addRegionTicket(RELOAD_WITNESS, position, 1, position);
+                for (int dz = -1; dz <= 1; dz++) for (int dx = -1; dx <= 1; dx++) {
+                    level.getChunk(x + dx, z + dz); // Deliberate fixture availability, never sampler acquisition.
+                }
+            } finally {
+                level.getChunkSource().removeRegionTicket(RELOAD_WITNESS, position, 0, position);
+            }
+            helper.runAfterDelay(25, () -> {
+            try {
                 final LevelChunk observed = level.getChunkSource().getChunkNow(x, z);
                 helper.assertTrue(observed != null && ChunkExposureData.initialized(level, observed),
                         "Reloaded FULL chunk must remain available through the first native level tick");
@@ -177,8 +204,9 @@ public final class SamplerGameTests {
                 // No block-change claim: endpoint actions are chance/config/provider dependent.
                 helper.succeed();
             } finally {
-                level.getChunkSource().removeRegionTicket(RELOAD_WITNESS, position, 0, position);
+                level.getChunkSource().removeRegionTicket(RELOAD_WITNESS, position, 1, position);
             }
+            });
         });
     }
 
